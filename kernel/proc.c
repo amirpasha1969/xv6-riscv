@@ -66,6 +66,7 @@ nice_to_weight(int nice)
 #define LCG_A 1664525u
 #define LCG_C 1013904223u
 static struct spinlock rand_lock;
+static struct spinlock rr_lock;
 static uint lcg_state = 12345;
 
 // Returns a number in [0, 99].
@@ -83,49 +84,36 @@ rand100(void)
 #endif
 
 #if defined(SCHED_CFS)
-// Minimum vruntime among RUNNABLE or RUNNING processes.
-// If `skip` is non-NULL, caller already holds `skip->lock` so we do not
-// re-acquire it (avoiding panic: acquire).
-static uint64
-cfs_min_vruntime(struct proc *skip)
-{
-  struct proc *p;
-  int found = 0;
-  uint64 min_vr = 0;
+// Active membership and vruntime updates share this lock. Always take
+// p->lock first. Placement never has to lock a second process.
+static struct spinlock cfs_lock;
+static char cfs_active[NPROC];
 
-  for (p = proc; p < &proc[NPROC]; p++) {
-    if (p == skip) {
-      if (p->state == RUNNABLE || p->state == RUNNING) {
-        if (!found || p->vruntime < min_vr) {
-          min_vr = p->vruntime;
-          found = 1;
-        }
-      }
-      continue;
-    }
-    acquire(&p->lock);
-    if (p->state == RUNNABLE || p->state == RUNNING) {
-      if (!found || p->vruntime < min_vr) {
-        min_vr = p->vruntime;
-        found = 1;
-      }
-    }
-    release(&p->lock);
-  }
-  return found ? min_vr : 0;
-}
-
-// Set vruntime for a new process or normalize when waking from sleep.
-// Caller must hold p->lock, and must NOT hold any other p->lock.
 static void
 cfs_place_proc(struct proc *p, int is_new)
 {
-  uint64 min_vr = cfs_min_vruntime(p);
-  if (is_new) {
-    p->vruntime = min_vr;
-  } else if (p->vruntime < min_vr) {
-    p->vruntime = min_vr;
+  uint64 minimum = 0;
+  int found = 0;
+
+  acquire(&cfs_lock);
+  for (int i = 0; i < NPROC; i++) {
+    if (cfs_active[i] && (!found || proc[i].vruntime < minimum)) {
+      minimum = proc[i].vruntime;
+      found = 1;
+    }
   }
+  if (is_new || p->vruntime < minimum)
+    p->vruntime = minimum;
+  cfs_active[p - proc] = 1;
+  release(&cfs_lock);
+}
+
+static void
+cfs_leave_active(struct proc *p)
+{
+  acquire(&cfs_lock);
+  cfs_active[p - proc] = 0;
+  release(&cfs_lock);
 }
 #endif
 
@@ -156,6 +144,9 @@ procinit(void)
   initlock(&wait_lock, "wait_lock");
 #if defined(SCHED_MLFQ)
   initlock(&rand_lock, "rand");
+  initlock(&rr_lock, "rr");
+#elif defined(SCHED_CFS)
+  initlock(&cfs_lock, "cfs");
 #endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
@@ -244,7 +235,7 @@ found:
   p->weight = nice_to_weight(0);
 
 #if defined(SCHED_CFS)
-  p->vruntime = 0;
+  p->slice_ticks = 0;
 #endif
 
   // Allocate a trapframe page.
@@ -491,6 +482,9 @@ kexit(int status)
 
   p->xstate = status;
   p->state = ZOMBIE;
+#if defined(SCHED_CFS)
+  cfs_leave_active(p);
+#endif
 
   release(&wait_lock);
 
@@ -564,6 +558,7 @@ rr_pick(void)
   struct proc *p;
   int i, idx;
 
+  acquire(&rr_lock);
   for (i = 1; i <= NPROC; i++) {
     idx = (rr_last + i) % NPROC;
     p = &proc[idx];
@@ -572,10 +567,12 @@ rr_pick(void)
       rr_last = idx;
       p->quantum_ticks = 0;
       p->wait_time = 0;
+      release(&rr_lock);
       return p;
     }
     release(&p->lock);
   }
+  release(&rr_lock);
   return 0;
 }
 
@@ -753,6 +750,7 @@ scheduler(void)
       continue;
     }
 
+    p->slice_ticks = 0;
     p->state = RUNNING;
     c->proc = p;
     swtch(&c->context, &p->context);
@@ -878,8 +876,7 @@ cfs_tick(void)
     return;
 
   uint my_w = CFS_BASE_WEIGHT;
-  uint64 my_vr = 0;
-  int my_pid = 0;
+  uint elapsed;
 
   acquire(&p->lock);
   if (p->state == RUNNING) {
@@ -887,11 +884,13 @@ cfs_tick(void)
     uint64 delta_vr = (1ULL * CFS_BASE_WEIGHT * CFS_SCALE) / w;
     if (delta_vr == 0)
       delta_vr = 1;
+    acquire(&cfs_lock);
     p->vruntime += delta_vr;
+    release(&cfs_lock);
+    p->slice_ticks++;
   }
   my_w = p->weight ? p->weight : CFS_BASE_WEIGHT;
-  my_vr = p->vruntime;
-  my_pid = p->pid;
+  elapsed = p->slice_ticks;
   release(&p->lock);
 
   uint64 total_w = 0;
@@ -915,29 +914,7 @@ cfs_tick(void)
   if (slice_ticks < CFS_MIN_GRAN)
     slice_ticks = CFS_MIN_GRAN;
 
-  uint64 step_vr = (1ULL * CFS_BASE_WEIGHT * CFS_SCALE) / my_w;
-  if (step_vr == 0)
-    step_vr = 1;
-  uint64 slice_vr = slice_ticks * step_vr;
-  if (slice_vr == 0)
-    slice_vr = 1;
-
-  int should_yield = 0;
-  for (q = proc; q < &proc[NPROC]; q++) {
-    acquire(&q->lock);
-    if (q->state == RUNNABLE) {
-      if (q->vruntime < my_vr || (q->vruntime == my_vr && q->pid < my_pid)) {
-        if ((my_vr % slice_vr) < step_vr) {
-          should_yield = 1;
-        }
-      }
-    }
-    release(&q->lock);
-    if (should_yield)
-      break;
-  }
-
-  if (should_yield)
+  if (elapsed >= slice_ticks)
     yield();
 }
 #endif
@@ -1033,6 +1010,9 @@ sleep(void)
   acquire(&p->lock);
   if (p->chan != 0) {
     p->state = SLEEPING;
+#if defined(SCHED_CFS)
+    cfs_leave_active(p);
+#endif
     sched();
   }
   release(&p->lock);
@@ -1189,36 +1169,41 @@ int
 getprocs(uint64 addr, int max)
 {
   struct proc *p;
-  struct pinfo *tmp;
-  int n = 0;
+  enum { per_page = PGSIZE / sizeof(struct pinfo) };
+  struct pinfo *pages[(NPROC + per_page - 1) / per_page];
+  int n = 0, allocated = 0, result = -1;
 
-  if(addr == 0 || max <= 0)
+  if (addr == 0 || max <= 0)
     return -1;
-  if(max > NPROC)
+  if (max > NPROC)
     max = NPROC;
-
-  tmp = (struct pinfo *)kalloc();
-  if(tmp == 0)
-    return -1;
-  memset(tmp, 0, PGSIZE);
+  int needed = (max + per_page - 1) / per_page;
+  while (allocated < needed) {
+    struct pinfo *page = kalloc();
+    if (page == 0)
+      goto out;
+    memset(page, 0, PGSIZE);
+    pages[allocated++] = page;
+  }
 
   acquire(&wait_lock);
   for(p = proc; p < &proc[NPROC] && n < max; p++){
     acquire(&p->lock);
     if(p->state != UNUSED){
-      tmp[n].pid = p->pid;
-      tmp[n].ppid = p->parent ? p->parent->pid : 0;
-      tmp[n].state = p->state;
-      tmp[n].sz = p->sz;
-      safestrcpy(tmp[n].name, p->name, sizeof(tmp[n].name));
+      struct pinfo *info = &pages[n / per_page][n % per_page];
+      info->pid = p->pid;
+      info->ppid = p->parent ? p->parent->pid : 0;
+      info->state = p->state;
+      info->sz = p->sz;
+      safestrcpy(info->name, p->name, sizeof(info->name));
 #if defined(SCHED_MLFQ)
-      tmp[n].queue = p->queue;
-      tmp[n].wait_time = p->wait_time;
-      tmp[n].burst = p->burst;
-      tmp[n].confidence = p->confidence;
+      info->queue = p->queue;
+      info->wait_time = p->wait_time;
+      info->burst = p->burst;
+      info->confidence = p->confidence;
 #elif defined(SCHED_CFS)
-      tmp[n].nice = p->nice;
-      tmp[n].vruntime = p->vruntime;
+      info->nice = p->nice;
+      info->vruntime = p->vruntime;
 #endif
       n++;
     }
@@ -1226,13 +1211,20 @@ getprocs(uint64 addr, int max)
   }
   release(&wait_lock);
 
-  if(copyout(myproc()->pagetable, myproc()->sz, addr, (char *)tmp,
-             n * sizeof(struct pinfo)) < 0){
-    kfree(tmp);
-    return -1;
+  for (int first = 0; first < n; first += per_page) {
+    int count = n - first;
+    if (count > per_page)
+      count = per_page;
+    if (copyout(myproc()->pagetable, myproc()->sz,
+                addr + first * sizeof(struct pinfo),
+                (char *)pages[first / per_page], count * sizeof(struct pinfo)) < 0)
+      goto out;
   }
-  kfree(tmp);
-  return n;
+  result = n;
+out:
+  while (allocated)
+    kfree(pages[--allocated]);
+  return result;
 }
 
 // Set SJF burst and confidence of process pid. Returns 0, or -1 on error.

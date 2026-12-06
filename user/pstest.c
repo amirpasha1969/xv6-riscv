@@ -22,8 +22,13 @@ main(void)
     if(pid == 0){
       if(i < 2)
         pause(500);
-      else
-        for(;;);
+      else {
+        uint start = uptime();
+        while (uptime() - start < 50)
+          ;
+        pause(500);
+      }
+      exit(0);
     }
     pids[i] = pid;
   }

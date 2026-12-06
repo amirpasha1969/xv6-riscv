@@ -1,0 +1,64 @@
+name: xv6 phase 1 checks
+on:
+  push:
+    branches: [phase1/scheduler-verification]
+permissions:
+  contents: read
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        scheduler: [RR, MLFQ, CFS]
+        cpus: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu qemu-system-misc python3-pexpect bc
+      - name: Build and run guest checks
+        env:
+          SCHED: ${{ matrix.scheduler }}
+          CPUS: ${{ matrix.cpus }}
+        run: |
+          make -j2 kernel/kernel fs.img SCHEDULER="$SCHED" CPUS="$CPUS"
+          /usr/bin/python3 - <<'PY'
+          import os, re, sys, pexpect
+          mode, cpus = os.environ['SCHED'], os.environ['CPUS']
+          vm = pexpect.spawn('make', ['qemu', 'SCHEDULER='+mode, 'CPUS='+cpus],
+                             encoding='utf-8', timeout=90, echo=False)
+          vm.logfile_read = sys.stdout
+          def command(cmd, timeout=90):
+              vm.sendline(cmd)
+              vm.expect_exact('$ ', timeout=timeout)
+              return vm.before
+          try:
+              vm.expect_exact('scheduler: '+mode)
+              vm.expect_exact('$ ')
+              ps = command('ps')
+              # init and the interactive shell persist across both snapshots.
+              rows = re.findall(r'(?m)^\s*(\d+)\s+\d+\s+\S+\s+[^\r\n]*?\s+(init|sh)\s*$', ps)
+              assert {name for _, name in rows} == {'init', 'sh'}, ps
+              vm.sendcontrol('p')
+              for pid, name in sorted(rows, key=lambda row: int(row[0])):
+                  vm.expect(r'(?m)^\s*'+pid+r'\s+\S+\s+'+name+r'\b')
+              vm.sendline('')
+              vm.expect_exact('$ ')
+              result = command('pstest')
+              assert 'FAIL' not in result and '3/3 OK' in result and '[7]' in result, result
+              if mode == 'MLFQ' and cpus == '1':
+                  assert 'mlfqtest: PASS' in command('mlfqtest', 440)
+              elif mode in ('CFS','RR') and cpus == '1':
+                  data = command('cfsshare '+mode.lower(), 150)
+                  assert 'DONE' in data and 'FAIL' not in data, data
+              elif mode == 'CFS':
+                  assert 'cfstest finished.' in command('cfstest')
+              else:
+                  assert 'all children finished' in command('rrtest')
+          finally:
+              vm.sendcontrol('a')
+              vm.send('x')
+              vm.close(force=True)
+          PY

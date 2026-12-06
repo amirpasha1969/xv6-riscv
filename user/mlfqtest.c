@@ -1,107 +1,122 @@
+// Run directly from the MLFQ shell with CPUS=1. A running FCFS parent
+// can hold the CPU while its runnable children accumulate waiting time.
 #include "kernel/types.h"
-#include "kernel/stat.h"
+#include "kernel/param.h"
+#include "kernel/pinfo.h"
 #include "user/user.h"
 
-// usage: cfstest [cfs|rr]
-//   (no arg) just print the results
-//   cfs      also check that counters follow the weight ratios
-//            (build with SCHEDULER=CFS CPUS=1)
-//   rr       also check that counters are about equal
-//            (build with SCHEDULER=RR CPUS=1)
-// xv6's printf has no width/precision support (%5d, %.2f), so none is used.
+static struct pinfo table[NPROC];
 
-#define NCHILD   3
-#define DURATION 600      // ticks every child keeps computing
-
-struct res { int id; uint64 cnt; };
-
-static int failures = 0;
-
-static void
-check(char *what, int ok)
+static int
+queue_of(int pid, int *parent)
 {
-  printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what);
-  if(!ok)
-    failures++;
+  int n = getprocs(table, NPROC);
+  for (int i = 0; i < n; i++) {
+    if (table[i].pid == pid) {
+      if (parent)
+        *parent = table[i].ppid;
+      return table[i].queue;
+    }
+  }
+  return -1;
 }
 
-// prints r/100 with two decimals
 static void
-print_ratio(char *label, uint64 r)
+spin_until(uint deadline)
 {
-  printf("  %s = %d.%d%d\n", label, (int)(r / 100), (int)(r / 10 % 10),
-         (int)(r % 10));
+  while ((int)(deadline - uptime()) > 0)
+    ;
+}
+
+static int
+aging(void)
+{
+  int child = fork();
+  if (child < 0)
+    return 0;
+  if (child == 0)
+    exit(0);
+
+  uint start = uptime();
+  int initial = queue_of(child, 0);
+  spin_until(start + AGING_LIMIT + 2);
+  int middle = queue_of(child, 0);
+  spin_until(start + 2 * AGING_LIMIT + 2);
+  int final = queue_of(child, 0);
+  wait(0);
+  printf("aging pid=%d: initial Q%d, after %d ticks Q%d, after %d ticks Q%d\n",
+         child, initial, AGING_LIMIT + 2, middle, 2 * AGING_LIMIT + 2, final);
+  return initial == 3 && middle == 2 && final == 1;
+}
+
+struct sample {
+  int id;
+  uint work;
+};
+
+static int
+sjf(void)
+{
+  int channel[2], children[2], created = 0, ok = 1;
+  uint work[2] = {0, 0};
+  if (pipe(channel) < 0)
+    return 0;
+  uint release_at = uptime() + AGING_LIMIT + 10;
+  uint deadline = release_at + 120;
+  for (int id = 0; id < 2; id++) {
+    int pid = fork();
+    if (pid < 0) {
+      ok = 0;
+      break;
+    }
+    if (pid == 0) {
+      close(channel[0]);
+      struct sample result = {id, 0};
+      while ((int)(deadline - uptime()) > 0)
+        result.work++;
+      write(channel[1], &result, sizeof(result));
+      close(channel[1]);
+      exit(0);
+    }
+    children[created++] = pid;
+    if (setsched(pid, id == 0 ? 1 : 8, 80) < 0)
+      ok = 0;
+  }
+  close(channel[1]);
+  spin_until(release_at);
+  for (int i = 0; i < created; i++)
+    if (queue_of(children[i], 0) != 2)
+      ok = 0;
+  for (int i = 0; i < created; i++) {
+    struct sample result;
+    if (read(channel[0], &result, sizeof(result)) != sizeof(result) ||
+        result.id < 0 || result.id > 1) {
+      ok = 0;
+      break;
+    }
+    work[result.id] = result.work;
+  }
+  close(channel[0]);
+  for (int i = 0; i < created; i++)
+    wait(0);
+  printf("SJF work: burst=1 %d, burst=8 %d\n", work[0], work[1]);
+  return ok && work[0] > work[1] && work[1] > 0;
 }
 
 int
-main(int argc, char *argv[])
+main(void)
 {
-  char *mode = argc > 1 ? argv[1] : "";
-  int nice[NCHILD] = {0, 5, 10};
-  int fd[2];
-  struct res r;
-  uint64 cnt[NCHILD];
-  uint64 r01, r12;
-  int end;
-
-  printf("== setnice argument checks ==\n");
-  check("setnice(self, 0) succeeds", setnice(getpid(), 0) == 0);
-  check("nice 20 is rejected", setnice(getpid(), 20) == -1);
-  check("nice -21 is rejected", setnice(getpid(), -21) == -1);
-  check("unknown pid is rejected", setnice(99999, 0) == -1);
-
-  printf("== CPU share by nice (children compute for %d ticks) ==\n",
-         DURATION);
-  pipe(fd);
-  end = uptime() + DURATION;            // same deadline for every child
-  for(int i = 0; i < NCHILD; i++){
-    if(fork() == 0){
-      uint64 c = 0;
-      volatile uint x = 0;
-      if(setnice(getpid(), nice[i]) < 0){
-        printf("setnice failed\n");
-        exit(1);
-      }
-      while(uptime() < end){
-        for(int k = 0; k < 1000; k++)
-          x++;
-        c++;
-      }
-      r.id = i;
-      r.cnt = c;
-      write(fd[1], &r, sizeof(r));
-      exit(0);
-    }
+  int parent = -1;
+  int own = queue_of(getpid(), &parent);
+  int shell = queue_of(parent, 0);
+  printf("shell pid=%d Q%d, test pid=%d Q%d\n", parent, shell, getpid(), own);
+  if (shell != 1 || own != 3) {
+    printf("Run mlfqtest directly from the MLFQ shell with CPUS=1\n");
+    exit(1);
   }
-  for(int i = 0; i < NCHILD; i++){
-    read(fd[0], &r, sizeof(r));
-    cnt[r.id] = r.cnt;
-  }
-  while(wait(0) > 0)
-    ;
-  close(fd[0]);
-  close(fd[1]);
-
-  for(int i = 0; i < NCHILD; i++)
-    printf("  nice=%d counter=%d\n", nice[i], (int)cnt[i]);
-  r01 = cnt[1] ? cnt[0] * 100 / cnt[1] : 0;
-  r12 = cnt[2] ? cnt[1] * 100 / cnt[2] : 0;
-  print_ratio("counter(nice 0) / counter(nice 5)", r01);
-  print_ratio("counter(nice 5) / counter(nice 10)", r12);
-  printf("  expected with CFS: about 3.06 and 3.05 (weights 1024/335, 335/110)\n");
-  printf("  expected with RR : about 1.00 and 1.00\n");
-
-  if(strcmp(mode, "cfs") == 0){
-    check("nice 0 gets 2.2x-4.0x of nice 5", r01 >= 220 && r01 <= 400);
-    check("nice 5 gets 2.2x-4.0x of nice 10", r12 >= 220 && r12 <= 400);
-  } else if(strcmp(mode, "rr") == 0){
-    check("nice 0 / nice 5 is about 1 (0.7-1.4)", r01 >= 70 && r01 <= 140);
-    check("nice 5 / nice 10 is about 1 (0.7-1.4)", r12 >= 70 && r12 <= 140);
-  }
-
-  if(failures)
-    printf("\nSOME CHECKS FAILED (%d)\n", failures);
-  else
-    printf("\nDONE\n");
-  exit(failures ? 1 : 0);
+  int promoted = aging();
+  int preferred = sjf();
+  int ok = promoted && preferred;
+  printf("mlfqtest: %s\n", ok ? "PASS" : "FAIL");
+  exit(ok ? 0 : 1);
 }

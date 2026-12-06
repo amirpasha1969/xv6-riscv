@@ -99,6 +99,7 @@ struct proc {
   // CFS fields (p->lock must be held)
   int nice;             // -20..19 (default 0)
   uint weight;          // weight corresponding to nice (default 1024)
+  uint slice_ticks;     // ticks since the current CFS dispatch
   uint64 vruntime;      // scaled virtual runtime (multiplied by CFS_SCALE)
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
